@@ -1,6 +1,6 @@
 module github.com/red-hat-storage/odf-cli
 
-go 1.25.10
+go 1.25.13
 
 require (
 	github.com/pkg/errors v0.9.1
