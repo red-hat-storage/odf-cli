@@ -45,6 +45,20 @@ func Test_parseFullyQualifiedCRD(t *testing.T) {
 			expectVersion:  "v1alpha1",
 		},
 		{
+			name:           "version override: storageclients.ocs.openshift.io uses v1alpha1",
+			input:          "storageclients.ocs.openshift.io",
+			expectResource: "storageclients",
+			expectGroup:    "ocs.openshift.io",
+			expectVersion:  "v1alpha1",
+		},
+		{
+			name:           "version override: storageconsumers.ocs.openshift.io uses v1alpha1",
+			input:          "storageconsumers.ocs.openshift.io",
+			expectResource: "storageconsumers",
+			expectGroup:    "ocs.openshift.io",
+			expectVersion:  "v1alpha1",
+		},
+		{
 			name:           "invalid format: missing dot",
 			input:          "invalidformat",
 			expectErr:      true,
