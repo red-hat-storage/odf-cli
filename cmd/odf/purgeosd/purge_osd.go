@@ -38,18 +38,17 @@ var CephPurgeOsdCmd = &cobra.Command{
 		// gather OSD details from k8s (deployment, PVC, PV) before any deletion
 		details := ceph.GatherOSDDetails(ctx, root.ClientSets, root.StorageClusterNamespace, osdID)
 
-		if !ceph.StopOSDIfRunning(ctx, root.ClientSets, root.StorageClusterNamespace, details) {
-			fmt.Println("Purge cancelled.")
+		ceph.StopOSDIfRunning(ctx, root.ClientSets, root.StorageClusterNamespace, details)
+
+		ceph.MarkOSDOut(ctx, root.ClientSets, root.OperatorNamespace, root.StorageClusterNamespace, osdID, osdIDStr)
+
+		// returns (forceRemoval, abort) where forceRemoval indicates if force should be used,
+		// and abort=true signals user declined force removal (purge should exit immediately)
+		forceRemoval, abort := ceph.DataMigrationPrompt(ctx, root.ClientSets, root.OperatorNamespace, root.StorageClusterNamespace, osdIDStr, osdID)
+
+		if abort {
 			return
 		}
-
-		if !ceph.MarkOSDOut(ctx, root.ClientSets, root.OperatorNamespace, root.StorageClusterNamespace, osdID, osdIDStr) {
-			fmt.Println("Purge cancelled.")
-			return
-		}
-
-		// returns true if force removal should be used (user chose not to wait)
-		forceRemoval := ceph.DataMigrationPrompt(ctx, root.ClientSets, root.OperatorNamespace, root.StorageClusterNamespace, osdIDStr, osdID)
 
 		ceph.PrintDryRun(details)
 

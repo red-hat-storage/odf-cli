@@ -256,8 +256,7 @@ func GatherOSDDetails(ctx context.Context, clientsets *k8sutil.Clientsets, stora
 // StopOSDIfRunning scales the OSD deployment to 0 replicas to stop the OSD process.
 // The OSD process must be stopped before the PVC is deleted to avoid I/O errors.
 // Skips the prompt if the deployment is already at 0 replicas.
-// Returns false if the user chooses to cancel.
-func StopOSDIfRunning(ctx context.Context, clientsets *k8sutil.Clientsets, storageNS string, details *OSDDetails) bool {
+func StopOSDIfRunning(ctx context.Context, clientsets *k8sutil.Clientsets, storageNS string, details *OSDDetails) {
 	deployment, err := clientsets.Kube.AppsV1().Deployments(storageNS).Get(ctx, details.DeploymentName, metav1.GetOptions{})
 	if err != nil {
 		logging.Fatal(fmt.Errorf("failed to get deployment %q: %v", details.DeploymentName, err))
@@ -265,7 +264,7 @@ func StopOSDIfRunning(ctx context.Context, clientsets *k8sutil.Clientsets, stora
 
 	if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
 		fmt.Printf("osd.%d is already stopped.\n", details.ID)
-		return true
+		return
 	}
 
 	// OSD is down, stop the deployment
@@ -282,20 +281,18 @@ func StopOSDIfRunning(ctx context.Context, clientsets *k8sutil.Clientsets, stora
 		dep, err := clientsets.Kube.AppsV1().Deployments(storageNS).Get(ctx, details.DeploymentName, metav1.GetOptions{})
 		if err == nil && dep.Status.Replicas == 0 {
 			fmt.Printf("osd.%d deployment stopped.\n", details.ID)
-			return true
+			return
 		}
 		time.Sleep(1 * time.Second)
 	}
 	logging.Warning("OSD pod did not terminate after 1 minute. Proceeding anyway...")
-	return true
 }
 
 // MarkOSDOut marks the OSD out of the cluster, which triggers Ceph to start
 // migrating data away from this OSD to the remaining OSDs.
 // Skips the prompt if the OSD is already marked out. Earlier steps are idempotent
 // so re-running the command picks up from here without repeating them.
-// Returns false if the user chooses to cancel.
-func MarkOSDOut(ctx context.Context, clientsets *k8sutil.Clientsets, operatorNS, storageNS string, osdID int, osdIDStr string) bool {
+func MarkOSDOut(ctx context.Context, clientsets *k8sutil.Clientsets, operatorNS, storageNS string, osdID int, osdIDStr string) {
 	out, err := exec.RunCommandInOperatorPod(ctx, clientsets, "ceph",
 		[]string{"osd", "dump", "--format", "json"}, operatorNS, storageNS, true)
 	if err != nil {
@@ -310,7 +307,7 @@ func MarkOSDOut(ctx context.Context, clientsets *k8sutil.Clientsets, operatorNS,
 	for _, o := range dump.OSDs {
 		if o.OSD == osdID && o.In == 0 {
 			fmt.Printf("osd.%d is already marked out, resuming purge.\n", osdID)
-			return true
+			return
 		}
 	}
 
@@ -320,15 +317,15 @@ func MarkOSDOut(ctx context.Context, clientsets *k8sutil.Clientsets, operatorNS,
 		[]string{"osd", "out", fmt.Sprintf("osd.%s", osdIDStr)}, operatorNS, storageNS, false); err != nil {
 		logging.Fatal(fmt.Errorf("failed to mark osd.%d out: %v", osdID, err))
 	}
-	return true
 }
 
 // DataMigrationPrompt checks if OSD is safe to destroy. If not, checks cluster status.
-// If all PGs are active+clean, returns true (force removal internally, no prompt needed).
+// If all PGs are active+clean, returns true for forceRemoval (force removal internally, no prompt needed).
 // Otherwise shows status and prompts user to wait for migration or proceed with force removal.
-func DataMigrationPrompt(ctx context.Context, clientsets *k8sutil.Clientsets, operatorNS, storageNS, osdIDStr string, osdID int) bool {
+// Returns (forceRemoval, abort) where abort=true signals user declined force removal.
+func DataMigrationPrompt(ctx context.Context, clientsets *k8sutil.Clientsets, operatorNS, storageNS, osdIDStr string, osdID int) (bool, bool) {
 	if safe, err := osd.SafeToDestroy(ctx, clientsets, operatorNS, storageNS, osdIDStr); err == nil && safe {
-		return false
+		return false, false
 	}
 
 	var status cephStatus
@@ -347,7 +344,7 @@ func DataMigrationPrompt(ctx context.Context, clientsets *k8sutil.Clientsets, op
 
 		if allClean {
 			logging.Info("All PGs are active+clean, proceeding with force.")
-			return true
+			return true, false
 		}
 		fmt.Printf("\nCeph is not fully clean right now:\n%s\n\n", strings.Join(pgStatusOutput, "\n"))
 	}
@@ -357,15 +354,15 @@ func DataMigrationPrompt(ctx context.Context, clientsets *k8sutil.Clientsets, op
 		fmt.Println()
 		if !PromptYN("Proceed with force removal?") {
 			fmt.Println("Purge aborted. Re-run this command when ready.")
-			return false
+			return false, true
 		}
 		logging.Warning("Force removing OSD.")
-		return true
+		return true, false
 	}
 
 	if !PromptYN("Wait for data migration to complete? (Ceph is moving data away from this OSD to other nodes)") {
 		logging.Warning("Forcing removal while data is still migrating. This increases the risk of data loss.")
-		return true
+		return true, false
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -389,7 +386,7 @@ func DataMigrationPrompt(ctx context.Context, clientsets *k8sutil.Clientsets, op
 			}
 			if safe {
 				fmt.Println("Data migration complete. OSD is safe to destroy.")
-				return false
+				return false, false
 			}
 			logging.Info("Data still migrating, checking again in 15s...")
 		}
