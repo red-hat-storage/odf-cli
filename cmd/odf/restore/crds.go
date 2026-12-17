@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// groupVersions defines the supported CRD groups and their corresponding API versions.
+// groupVersions defines the supported CRD groups and their corresponding default API versions.
 var groupVersions = map[string]string{
 	"ocs.openshift.io":       "v1",
 	"ceph.rook.io":           "v1",
@@ -20,6 +20,20 @@ var groupVersions = map[string]string{
 	"odf.openshift.io":       "v1alpha1",
 	"noobaa.io":              "v1alpha1",
 	"csiaddons.openshift.io": "v1alpha1",
+}
+
+// resourceVersionOverrides maps specific "resource.group" to a version that differs
+// from the group default. For example, storageclients and storageconsumers are v1alpha1
+// under ocs.openshift.io, while storageclusters is v1.
+var resourceVersionOverrides = map[string]string{
+	"storageclients.ocs.openshift.io":   "v1alpha1",
+	"storageconsumers.ocs.openshift.io": "v1alpha1",
+}
+
+// clusterScopedResources lists fully qualified CRD names that are cluster-scoped
+// (not namespaced) and require cluster-scoped API calls.
+var clusterScopedResources = map[string]bool{
+	"storageclients.ocs.openshift.io": true,
 }
 
 // groupNameKeys returns the keys of a string map. It is used to print out supported group names.
@@ -43,9 +57,14 @@ func parseFullyQualifiedCRD(fqcrd string) (resourceName, groupName, version stri
 	resourceName = parts[0]
 	groupName = parts[1]
 
-	version, ok := groupVersions[groupName]
-	if !ok {
-		return "", "", "", fmt.Errorf("unsupported group %q; supported groups are: %v", groupName, groupNameKeys(groupVersions))
+	if v, ok := resourceVersionOverrides[fqcrd]; ok {
+		version = v
+	} else {
+		var found bool
+		version, found = groupVersions[groupName]
+		if !found {
+			return "", "", "", fmt.Errorf("unsupported group %q; supported groups are: %v", groupName, groupNameKeys(groupVersions))
+		}
 	}
 	return resourceName, groupName, version, nil
 }
@@ -77,8 +96,17 @@ var deletedCmd = &cobra.Command{
 		if len(args) > 1 {
 			newArgs[1] = args[1]
 		}
+		isStorageClusters := slices.Contains(newArgs, "storageclusters")
+
+		if isStorageClusters {
+			logging.Info("Scaling down ocs-client-operator-controller-manager")
+			if err := k8sutil.SetDeploymentScale(cmd.Context(), root.ClientSets.Kube, root.OperatorNamespace, "ocs-client-operator-controller-manager", 0); err != nil {
+				logging.Warning("Failed to scale down ocs-client-operator-controller-manager: %v", err)
+			}
+		}
+
 		var customResources []pkgrestore.CustomResource
-		if slices.Contains(newArgs, "storageclusters") {
+		if isStorageClusters {
 			customResources = []pkgrestore.CustomResource{
 				// ceph.rook.io/v1
 				{Group: "ceph.rook.io", Version: "v1", Resource: "cephblockpoolradosnamespaces"},
@@ -108,6 +136,7 @@ var deletedCmd = &cobra.Command{
 
 				// ocs.openshift.io/v1alpha1
 				{Group: "ocs.openshift.io", Version: "v1alpha1", Resource: "storageconsumers"},
+				{Group: "ocs.openshift.io", Version: "v1alpha1", Resource: "storageclients", ClusterScoped: true},
 			}
 		} else if slices.Contains(newArgs, "cephclusters") {
 			customResources = []pkgrestore.CustomResource{
@@ -139,9 +168,22 @@ var deletedCmd = &cobra.Command{
 			customResources = []pkgrestore.CustomResource{}
 		}
 
-		pkgrestore.RestoreCrd(cmd.Context(), root.ClientSets, root.OperatorNamespace, root.StorageClusterNamespace, groupName, version, "ocs-operator", customResources, newArgs)
+		isClusterScoped := clusterScopedResources[args[0]]
+		pkgrestore.RestoreCrdWithScope(cmd.Context(), root.ClientSets, root.OperatorNamespace, root.StorageClusterNamespace, groupName, version, "ocs-operator", customResources, isClusterScoped, newArgs)
+
+		if isStorageClusters {
+			pkgrestore.RestoreDeletedClusterScopedCR(cmd.Context(), root.ClientSets, "ocs.openshift.io", "v1alpha1", "storageclients")
+			pkgrestore.DeleteNamespacedCRForReCreation(cmd.Context(), root.ClientSets, root.StorageClusterNamespace, "ocs.openshift.io", "v1alpha1", "storageconsumers", "internal")
+		}
+
 		if err := k8sutil.SetDeploymentScale(cmd.Context(), root.ClientSets.Kube, root.OperatorNamespace, "ocs-operator", 1); err != nil {
 			logging.Fatal(fmt.Errorf("failed to scale up ocs-operator: %v", err))
+		}
+		if isStorageClusters {
+			logging.Info("Scaling up ocs-client-operator-controller-manager")
+			if err := k8sutil.SetDeploymentScale(cmd.Context(), root.ClientSets.Kube, root.OperatorNamespace, "ocs-client-operator-controller-manager", 1); err != nil {
+				logging.Warning("Failed to scale up ocs-client-operator-controller-manager: %v", err)
+			}
 		}
 	},
 }
