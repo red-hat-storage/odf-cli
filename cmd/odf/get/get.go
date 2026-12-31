@@ -19,4 +19,5 @@ func init() {
 	GetCmd.AddCommand(drHealthCmd)
 	GetCmd.AddCommand(drPrereqCmd)
 	GetCmd.AddCommand(monEndpoints)
+	GetCmd.AddCommand(storageCapacity)
 }
