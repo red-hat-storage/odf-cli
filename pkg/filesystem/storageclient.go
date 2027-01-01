@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	csiv1 "github.com/ceph/ceph-csi-operator/api/v1"
 	ocsclientv1alpha1 "github.com/red-hat-storage/ocs-client-operator/api/v1alpha1"
@@ -86,8 +87,18 @@ func ResolveStorageClientConfig(ctx context.Context, clientsets *k8sutil.Clients
 		return nil, fmt.Errorf("secret %q missing userID or userKey", secretName)
 	}
 
-	// 6. Find CephFS CSI controller plugin pod
-	label := fmt.Sprintf("app=%s.cephfs.csi.ceph.com-ctrlplugin", namespace)
+	// 6. Find CephFS CSI controller plugin pod from Driver CR name
+	var driverList csiv1.DriverList
+	if err := ctrlClient.List(ctx, &driverList, ctrl.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("failed to list drivers in namespace %q: %v", namespace, err)
+	}
+	idxDriver := slices.IndexFunc(driverList.Items, func(d csiv1.Driver) bool {
+		return strings.HasSuffix(d.Name, ".cephfs.csi.ceph.com")
+	})
+	if idxDriver == -1 {
+		return nil, fmt.Errorf("no cephfs driver found in namespace %q", namespace)
+	}
+	label := fmt.Sprintf("app=%s-ctrlplugin", driverList.Items[idxDriver].Name)
 	pods, err := clientsets.Kube.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: label})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list cephfs ctrlplugin pods: %v", err)

@@ -36,6 +36,7 @@ func TestResolveStorageClientConfig(t *testing.T) {
 
 	tests := []struct {
 		name         string
+		namespace    string
 		setupFn      func() (*k8sutil.Clientsets, ctrl.Client)
 		expectErr    bool
 		expectErrMsg string
@@ -69,7 +70,10 @@ func TestResolveStorageClientConfig(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: connName, Namespace: namespace},
 					Spec:       csiv1.CephConnectionSpec{Monitors: []string{"10.0.0.1:6789"}},
 				}
-				fakeCtrl := ctrlfake.NewClientBuilder().WithScheme(newScheme()).WithObjects(sc, profile, conn).Build()
+				driver := &csiv1.Driver{
+					ObjectMeta: metav1.ObjectMeta{Name: namespace + ".cephfs.csi.ceph.com", Namespace: namespace},
+				}
+				fakeCtrl := ctrlfake.NewClientBuilder().WithScheme(newScheme()).WithObjects(sc, profile, conn, driver).Build()
 
 				secret := &corev1.Secret{
 					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: namespace},
@@ -93,6 +97,66 @@ func TestResolveStorageClientConfig(t *testing.T) {
 				assert.Equal(t, "10.0.0.1:6789", cfg.ExecConfig.MonIP)
 				assert.Equal(t, "client.admin", cfg.ExecConfig.UserID)
 				assert.Equal(t, "AQD1234567890==", cfg.ExecConfig.UserKey)
+			},
+		},
+		{
+			// ROSA HCP: ODF runs in a namespace (odf-storage) that differs from
+			// the CSI driver name prefix (openshift-storage). The ctrlplugin pod
+			// label must come from the Driver CR name, not the namespace.
+			name:      "driver name differs from namespace",
+			namespace: "odf-storage",
+			setupFn: func() (*k8sutil.Clientsets, ctrl.Client) {
+				ns := "odf-storage"
+				driverPrefix := "openshift-storage"
+				sc := &ocsclientv1alpha1.StorageClient{
+					ObjectMeta: metav1.ObjectMeta{Name: storageClientName, UID: storageClientUID},
+				}
+				profile := &csiv1.ClientProfile{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "test-profile", Namespace: ns,
+						OwnerReferences: []metav1.OwnerReference{
+							{Kind: "StorageClient", UID: storageClientUID, APIVersion: "ocs.openshift.io/v1alpha1", Name: storageClientName},
+						},
+					},
+					Spec: csiv1.ClientProfileSpec{
+						CephConnectionRef: corev1.LocalObjectReference{Name: connName},
+						CephFs: &csiv1.CephFsConfigSpec{
+							SubVolumeGroup: "csi",
+							RadosNamespace: &radosNS,
+							CephCsiSecrets: &csiv1.CephCsiSecretsSpec{
+								ControllerPublishSecret: corev1.SecretReference{Name: secretName},
+							},
+						},
+					},
+				}
+				conn := &csiv1.CephConnection{
+					ObjectMeta: metav1.ObjectMeta{Name: connName, Namespace: ns},
+					Spec:       csiv1.CephConnectionSpec{Monitors: []string{"10.0.0.1:6789"}},
+				}
+				cephFsDriver := &csiv1.Driver{
+					ObjectMeta: metav1.ObjectMeta{Name: driverPrefix + ".cephfs.csi.ceph.com", Namespace: ns},
+				}
+				rbdDriver := &csiv1.Driver{
+					ObjectMeta: metav1.ObjectMeta{Name: driverPrefix + ".rbd.csi.ceph.com", Namespace: ns},
+				}
+				fakeCtrl := ctrlfake.NewClientBuilder().WithScheme(newScheme()).WithObjects(sc, profile, conn, cephFsDriver, rbdDriver).Build()
+
+				secret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: ns},
+					Data:       map[string][]byte{"userID": []byte("client.admin"), "userKey": []byte("AQD1234567890==")},
+				}
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "csi-cephfsplugin-controller-0", Namespace: ns,
+						Labels: map[string]string{"app": driverPrefix + ".cephfs.csi.ceph.com-ctrlplugin"},
+					},
+				}
+				return &k8sutil.Clientsets{Kube: kubefake.NewSimpleClientset(secret, pod)}, fakeCtrl
+			},
+			validateFn: func(t *testing.T, cfg *StorageClientConfig) {
+				assert.NotNil(t, cfg.ExecConfig)
+				assert.Equal(t, "csi-cephfsplugin-controller-0", cfg.ExecConfig.PodName)
+				assert.Equal(t, "odf-storage", cfg.ExecConfig.PodNamespace)
 			},
 		},
 		{
@@ -197,7 +261,11 @@ func TestResolveStorageClientConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			clientsets, ctrlClient := tt.setupFn()
-			cfg, err := ResolveStorageClientConfig(ctx, clientsets, ctrlClient, storageClientName, namespace)
+			ns := tt.namespace
+			if ns == "" {
+				ns = namespace
+			}
+			cfg, err := ResolveStorageClientConfig(ctx, clientsets, ctrlClient, storageClientName, ns)
 			if tt.expectErr {
 				assert.Error(t, err)
 				if tt.expectErrMsg != "" {
@@ -205,6 +273,9 @@ func TestResolveStorageClientConfig(t *testing.T) {
 				}
 			} else {
 				assert.NoError(t, err)
+				if err != nil {
+					t.FailNow()
+				}
 				if tt.validateFn != nil {
 					tt.validateFn(t, cfg)
 				}
